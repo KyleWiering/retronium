@@ -1,92 +1,81 @@
 // ============================================================================
 // Server Configuration
 // ============================================================================
-// Configuration for PeerJS signaling server and ICE (STUN/TURN) servers.
-// Auto-detected based on hostname for Docker/local environments.
-// Can be overridden via URL parameter: ?useLocalServers=true or ?useLocalServers=false
+// Configuration for WebSocket server connection.
+// Automatically detects environment and uses appropriate server host.
+
 
 const RETRONIUM_CONFIG = (() => {
     // Auto-detect if running in Docker/local environment
     const hostname = window.location.hostname;
+    const protocol = window.location.protocol === 'https:' ? 'https:' : 'http:';
+    const wsProtocol = protocol === 'https:' ? 'wss:' : 'ws:';
+
     const isLocalEnv = hostname === 'localhost' ||
                        hostname === '127.0.0.1' ||
                        hostname === 'webserver' ||
                        hostname.startsWith('172.') ||
                        hostname.startsWith('192.168.');
 
-    // Check for explicit override via URL parameter
+    // Check for explicit override via URL parameter (?serverHost=...)
     const urlParams = new URLSearchParams(window.location.search);
-    const forceLocal = urlParams.get('useLocalServers') === 'true';
-    const forceCloud = urlParams.get('useLocalServers') === 'false';
+    const serverHostOverride = urlParams.get('serverHost');
 
-    const useLocalServers = forceCloud ? false : (forceLocal || isLocalEnv);
+    let serverBase, wsBase;
 
-    if (useLocalServers) {
-        // Self-hosted configuration (Docker/LAN)
-        // Determine PeerJS server host based on environment
-        const peerHost = hostname === 'webserver' ? 'peerjs-server' : hostname;
-        const turnHost = hostname === 'webserver' ? 'coturn' : hostname;
+    if (serverHostOverride) {
+        // Explicit override
+        const secure = serverHostOverride.startsWith('https://') || serverHostOverride.includes('waryway.com');
+        const wsProto = secure ? 'wss:' : 'ws:';
+        const httpProto = secure ? 'https:' : 'http:';
+        const cleanHost = serverHostOverride.replace(/^https?:\/\//, '').replace(/^wss?:\/\//, '');
 
-        return {
-            useLocalServers: true,
-            peerjs: {
-                host: peerHost,
-                port: 9000,
-                path: '/peerjs',
-                secure: false,
-                debug: 2
-            },
-            iceServers: [
-                // Self-hosted STUN
-                { urls: `stun:${turnHost}:3478` },
-                // Self-hosted TURN (for NAT traversal)
-                {
-                    urls: `turn:${turnHost}:3478`,
-                    username: 'retronium',
-                    credential: 'retronium123'
-                }
-            ]
-        };
+        serverBase = `${httpProto}//${cleanHost}`;
+        wsBase = `${wsProto}//${cleanHost}`;
+    } else if (isLocalEnv) {
+        // Local development or Docker
+        const port = hostname === 'webserver' ? '' : ':9000';
+        serverBase = `${protocol}//${hostname}${port}`;
+        wsBase = `${wsProtocol}//${hostname}${port}`;
     } else {
-        // Cloud/production configuration (PeerJS cloud + public STUN servers)
-        return {
-            useLocalServers: false,
-            peerjs: {
-                // Uses PeerJS cloud server by default when no host specified
-            },
-            iceServers: [
-                { urls: 'stun:stun.l.google.com:19302' },
-                { urls: 'stun:stun1.l.google.com:19302' },
-                { urls: 'stun:stun2.l.google.com:19302' },
-                { urls: 'stun:stun3.l.google.com:19302' },
-                { urls: 'stun:stun4.l.google.com:19302' }
-            ]
-        };
+        // Production - use waryway.com domain
+        serverBase = 'https://retronium.waryway.com';
+        wsBase = 'wss://retronium.waryway.com';
     }
+
+    return {
+        serverBase,
+        wsBase,
+        apiPath: '/retronium/api',
+        environment: isLocalEnv ? 'local' : 'production'
+    };
 })();
 
 // Log configuration on startup
-console.log('[Retronium] Server configuration:', RETRONIUM_CONFIG.useLocalServers ? 'LOCAL' : 'CLOUD');
-console.log('[Retronium] PeerJS config:', RETRONIUM_CONFIG.peerjs);
-console.log('[Retronium] ICE servers:', RETRONIUM_CONFIG.iceServers.map(s => s.urls));
+console.log('[Retronium] Environment:', RETRONIUM_CONFIG.environment);
+console.log('[Retronium] API Base:', RETRONIUM_CONFIG.serverBase + RETRONIUM_CONFIG.apiPath);
+console.log('[Retronium] WebSocket Base:', RETRONIUM_CONFIG.wsBase + RETRONIUM_CONFIG.apiPath + '/ws');
 
 // ============================================================================
 // Application State
 // ============================================================================
 const state = {
     currentPhase: 1,
-    myPeerId: null,
+    sessionId: null,
+    userId: null,
     isHost: false,
-    peer: null,
-    connections: [],
-    participants: [], // Will now store objects: {username, peerId, role}
+    ws: null,              // WebSocket connection
+    wsReconnectAttempts: 0,
+    wsMaxReconnectAttempts: 5,
+    participants: [],      // {id, username, role, joinedAt}
     cards: [],
     groups: [],
     votes: {},
     myVotesRemaining: 3,
     actionItems: [],
     username: `User${Math.floor(Math.random() * 10000)}`,
-    myRole: 'participant' // moderator, participant, or guest
+    myRole: 'participant', // moderator, participant, or guest
+    networkLog: []         // For debugging WebSocket messages
 };
 
 // Utility Functions
@@ -149,6 +138,220 @@ function canComment() {
 
 function canNavigate() {
     return state.myRole === 'moderator';
+}
+
+// ============================================================================
+// WebSocket Connection Management
+// ============================================================================
+
+function connectWebSocket(sessionId, username, userId) {
+    const wsUrl = `${RETRONIUM_CONFIG.wsBase}${RETRONIUM_CONFIG.apiPath}/ws?session=${sessionId}&user=${encodeURIComponent(username)}&userId=${userId}`;
+
+    console.log('[WS] Connecting to:', wsUrl);
+
+    try {
+        state.ws = new WebSocket(wsUrl);
+
+        state.ws.onopen = () => {
+            console.log('[WS] Connected to session:', sessionId);
+            state.wsReconnectAttempts = 0;
+            updateConnectionStatus('connected', 'Connected');
+
+            // Log connection event
+            logNetworkEvent('connection_open', { session: sessionId });
+
+            // Send initial join message
+            sendMessage({
+                type: 'join',
+                payload: {
+                    username: username,
+                    userId: userId,
+                    timestamp: Date.now()
+                }
+            });
+        };
+
+        state.ws.onmessage = (event) => {
+            try {
+                const message = JSON.parse(event.data);
+                console.log('[WS] Message received:', message.type, message);
+                handleWebSocketMessage(message);
+            } catch (err) {
+                console.error('[WS] Failed to parse message:', err);
+            }
+        };
+
+        state.ws.onerror = (error) => {
+            console.error('[WS] Error:', error);
+            updateConnectionStatus('error', 'Connection Error');
+        };
+
+        state.ws.onclose = (event) => {
+            console.log('[WS] Connection closed:', event.code, event.reason);
+            updateConnectionStatus('disconnected', 'Disconnected');
+
+            // Attempt reconnection
+            if (state.sessionId && state.wsReconnectAttempts < state.wsMaxReconnectAttempts) {
+                state.wsReconnectAttempts++;
+                console.log(`[WS] Reconnecting (attempt ${state.wsReconnectAttempts})...`);
+                setTimeout(() => {
+                    connectWebSocket(state.sessionId, state.username, state.userId);
+                }, 2000 * state.wsReconnectAttempts);
+            }
+        };
+
+    } catch (err) {
+        console.error('[WS] Failed to create WebSocket:', err);
+        alert('Failed to connect to server. Please check your connection.');
+    }
+}
+
+function sendMessage(message) {
+    if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
+        console.warn('[WS] Cannot send message, WebSocket not connected');
+        return false;
+    }
+
+    try {
+        state.ws.send(JSON.stringify(message));
+        logNetworkEvent('message_sent', { type: message.type });
+        return true;
+    } catch (err) {
+        console.error('[WS] Failed to send message:', err);
+        return false;
+    }
+}
+
+function handleWebSocketMessage(message) {
+    logNetworkEvent('data_received', { type: message.type, from: message.from });
+
+    const { type, payload, from } = message;
+
+    switch (type) {
+        case 'join':
+            // Another user joined
+            if (payload.username && from !== state.userId) {
+                console.log('[WS] User joined:', payload.username);
+                // Participant will be added via participants_sync message
+            }
+            break;
+
+        case 'leave':
+            // User left
+            if (from !== state.userId) {
+                state.participants = state.participants.filter(p => p.id !== from);
+                updateAllDisplays();
+            }
+            break;
+
+        case 'state':
+            // Full state sync
+            if (payload.currentPhase !== undefined) state.currentPhase = payload.currentPhase;
+            if (payload.cards) state.cards = payload.cards;
+            if (payload.groups) state.groups = payload.groups;
+            if (payload.votes) state.votes = payload.votes;
+            if (payload.actionItems) state.actionItems = payload.actionItems;
+            updateAllDisplays();
+            break;
+
+        case 'participants_sync':
+        case 'participant_added':
+            // Update participants list
+            if (payload.participants) {
+                state.participants = payload.participants;
+                updateParticipantsList();
+            }
+            break;
+
+        case 'card_added':
+            if (payload.card) {
+                state.cards.push(payload.card);
+                renderCards();
+            }
+            break;
+
+        case 'card_deleted':
+            if (payload.cardId) {
+                state.cards = state.cards.filter(c => c.id !== payload.cardId);
+                renderCards();
+            }
+            break;
+
+        case 'card_updated':
+            if (payload.card) {
+                const index = state.cards.findIndex(c => c.id === payload.card.id);
+                if (index !== -1) {
+                    state.cards[index] = payload.card;
+                    renderCards();
+                }
+            }
+            break;
+
+        case 'group_created':
+            if (payload.group) {
+                state.groups.push(payload.group);
+                renderGroupingPhase();
+            }
+            break;
+
+        case 'group_updated':
+            if (payload.group) {
+                const index = state.groups.findIndex(g => g.id === payload.group.id);
+                if (index !== -1) {
+                    state.groups[index] = payload.group;
+                    renderGroupingPhase();
+                }
+            }
+            break;
+
+        case 'vote':
+            if (payload.groupId && payload.userId) {
+                if (!state.votes[payload.groupId]) {
+                    state.votes[payload.groupId] = [];
+                }
+                state.votes[payload.groupId].push(payload.userId);
+                renderVotingPhase();
+            }
+            break;
+
+        case 'phase_changed':
+            if (payload.phase !== undefined) {
+                state.currentPhase = payload.phase;
+                updatePhaseDisplay();
+            }
+            break;
+
+        case 'heartbeat':
+            // Respond to heartbeat
+            sendMessage({ type: 'heartbeat', payload: { timestamp: Date.now() } });
+            break;
+
+        default:
+            console.log('[WS] Unknown message type:', type);
+    }
+}
+
+function disconnectWebSocket() {
+    if (state.ws) {
+        state.ws.close();
+        state.ws = null;
+    }
+    state.sessionId = null;
+    state.userId = null;
+    state.wsReconnectAttempts = 0;
+}
+
+function logNetworkEvent(event, data) {
+    state.networkLog.push({
+        timestamp: new Date().toISOString(),
+        event: event,
+        data: data
+    });
+
+    // Keep last 100 events
+    if (state.networkLog.length > 100) {
+        state.networkLog = state.networkLog.slice(-100);
+    }
 }
 
 // ============================================================================
@@ -580,11 +783,13 @@ function getPeerConfig() {
 }
 
 // Connection Management
-function hostSession() {
+async function hostSession() {
     // Prompt for username
     const username = prompt('Enter your name:', state.username);
     if (username && username.trim()) {
         state.username = username.trim();
+    } else {
+        return; // User cancelled
     }
     
     const browserInfo = getBrowserInfo();
@@ -598,112 +803,57 @@ function hostSession() {
     console.log('Starting host session with browser:', browserInfo, 'ICE mode:', getIceConfigMode());
     
     try {
-        // Build PeerJS configuration from RETRONIUM_CONFIG
-        const peerConfig = {
-            config: {
-                iceServers: RETRONIUM_CONFIG.iceServers
-            },
-            debug: RETRONIUM_CONFIG.peerjs.debug || 0
-        };
+        updateConnectionStatus('connecting', 'Creating session...');
 
-        // Add self-hosted server settings if configured
-        if (RETRONIUM_CONFIG.useLocalServers) {
-            peerConfig.host = RETRONIUM_CONFIG.peerjs.host;
-            peerConfig.port = RETRONIUM_CONFIG.peerjs.port;
-            peerConfig.path = RETRONIUM_CONFIG.peerjs.path;
-            peerConfig.secure = RETRONIUM_CONFIG.peerjs.secure;
+        // Call REST API to create session
+        const apiUrl = `${RETRONIUM_CONFIG.serverBase}${RETRONIUM_CONFIG.apiPath}/sessions`;
+        console.log('[API] Creating session at:', apiUrl);
+
+        const response = await fetch(apiUrl, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({
+                username: state.username
+            })
+        });
+
+        if (!response.ok) {
+            throw new Error(`Server returned ${response.status}: ${response.statusText}`);
         }
 
-        console.log('[Retronium] Creating peer with config:', peerConfig);
+        const session = await response.json();
+        console.log('[API] Session created:', session);
 
-        state.peer = new Peer(peerConfig);
+        // Update state
+        state.sessionId = session.id;
+        state.userId = session.hostPeerId;
         state.isHost = true;
         state.myRole = 'moderator'; // Host is moderator by default
         
-        state.peer.on('open', (id) => {
-            state.myPeerId = id;
-            document.getElementById('session-id').value = id;
-            document.getElementById('host-info').classList.remove('hidden');
-            document.getElementById('host-btn').disabled = true;
-            updateConnectionStatus(true);
-            
-            logNetworkEvent('host_peer_open', { 
-                peerId: id,
-                browserInfo: browserInfo
-            });
-            console.log('Host peer opened with ID:', id);
-            
-            addParticipant(state.username, state.myPeerId, 'moderator', true);
-            updateModeratorControls();
-            broadcastState();
-        });
-        
-        state.peer.on('connection', (conn) => {
-            logNetworkEvent('incoming_connection', { 
-                peer: conn.peer,
-                connectionId: conn.connectionId 
-            });
-            console.log('Incoming connection from peer:', conn.peer);
-            setupConnection(conn);
-        });
-        
-        state.peer.on('disconnected', () => {
-            logNetworkEvent('peer_disconnected', { isHost: true });
-            console.warn('Host peer disconnected from signaling server');
-            
-            // Notify all connected clients that host is going away
-            if (state.connections.length > 0) {
-                broadcastMessage({
-                    type: 'host_disconnecting',
-                    message: 'Host is disconnecting'
-                });
-            }
-            
-            // Try to reconnect
-            if (!state.peer.destroyed) {
-                console.log('Attempting to reconnect host peer...');
-                state.peer.reconnect();
-            }
-        });
-        
-        state.peer.on('error', (err) => {
-            const errorDetails = {
-                type: err.type,
-                message: err.message,
-                name: err.name,
-                stack: err.stack,
-                isHost: true,
-                browserInfo: browserInfo
-            };
-            
-            logNetworkEvent('host_peer_error', errorDetails);
-            console.error('Host peer error:', errorDetails);
-            
-            let errorMsg = 'Connection error: ' + err.type;
-            if (err.type === 'network') {
-                errorMsg = 'Network error. Please check your internet connection and try again.';
-            } else if (err.type === 'server-error') {
-                errorMsg = 'Server connection error. Please try again in a moment.';
-            } else if (err.message) {
-                errorMsg = 'Connection error: ' + err.message;
-            }
-            errorMsg += '\n\nFor detailed troubleshooting:\n1. Open browser console (F12)\n2. Check Settings → Debug Info';
-            alert(errorMsg);
-        });
+        // Update UI
+        document.getElementById('session-id').value = session.id;
+        document.getElementById('host-info').classList.remove('hidden');
+        document.getElementById('host-btn').disabled = true;
+
+        // Add self to participants
+        addParticipant(state.username, state.userId, 'moderator', true);
+        updateModeratorControls();
+
+        // Connect WebSocket
+        connectWebSocket(session.id, state.username, state.userId);
+
     } catch (error) {
-        logNetworkEvent('host_session_exception', { 
-            error: error.toString(),
-            message: error.message,
-            stack: error.stack
-        });
-        console.error('Failed to create peer:', error);
-        alert('Failed to start hosting. Please try again.\n\nError: ' + error.message + '\n\nCheck browser console (F12) for details.');
+        console.error('[API] Failed to create session:', error);
+        updateConnectionStatus('error', 'Failed to connect');
+        alert('Failed to create session: ' + error.message + '\n\nPlease check:\n1. Server is running\n2. Network connection is active\n3. CORS is configured correctly');
     }
 }
 
-function joinSession() {
-    const peerId = document.getElementById('peer-id-input').value.trim();
-    if (!peerId) {
+async function joinSession() {
+    const sessionId = document.getElementById('peer-id-input').value.trim();
+    if (!sessionId) {
         alert('Please enter a session ID');
         return;
     }
@@ -712,6 +862,8 @@ function joinSession() {
     const username = prompt('Enter your name:', state.username);
     if (username && username.trim()) {
         state.username = username.trim();
+    } else {
+        return; // User cancelled
     }
     
     const browserInfo = getBrowserInfo();
@@ -726,106 +878,55 @@ function joinSession() {
     console.log('Starting join session to peer:', peerId, 'with browser:', browserInfo, 'ICE mode:', getIceConfigMode());
     
     try {
-        // Build PeerJS configuration from RETRONIUM_CONFIG
-        const peerConfig = {
-            config: {
-                iceServers: RETRONIUM_CONFIG.iceServers
-            },
-            debug: RETRONIUM_CONFIG.peerjs.debug || 0
-        };
+        updateConnectionStatus('connecting', 'Joining session...');
 
-        // Add self-hosted server settings if configured
-        if (RETRONIUM_CONFIG.useLocalServers) {
-            peerConfig.host = RETRONIUM_CONFIG.peerjs.host;
-            peerConfig.port = RETRONIUM_CONFIG.peerjs.port;
-            peerConfig.path = RETRONIUM_CONFIG.peerjs.path;
-            peerConfig.secure = RETRONIUM_CONFIG.peerjs.secure;
+        // Call REST API to join session
+        const apiUrl = `${RETRONIUM_CONFIG.serverBase}${RETRONIUM_CONFIG.apiPath}/sessions/${sessionId}/join`;
+        console.log('[API] Joining session at:', apiUrl);
+
+        const response = await fetch(apiUrl, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({
+                username: state.username
+            })
+        });
+
+        if (!response.ok) {
+            if (response.status === 404) {
+                throw new Error('Session not found. Please check the Session ID.');
+            }
+            throw new Error(`Server returned ${response.status}: ${response.statusText}`);
         }
 
-        console.log('[Retronium] Creating peer with config:', peerConfig);
+        const result = await response.json();
+        console.log('[API] Joined session:', result);
 
-        state.peer = new Peer(peerConfig);
+        // Update state
+        state.sessionId = sessionId;
+        state.userId = result.participantId;
+        state.isHost = false;
         state.myRole = 'participant'; // Joiners are participants by default
         
-        state.peer.on('open', (id) => {
-            state.myPeerId = id;
-            
-            logNetworkEvent('join_peer_open', { 
-                myPeerId: id,
-                targetPeerId: peerId,
-                browserInfo: browserInfo
-            });
-            console.log('Join peer opened with ID:', id, 'attempting to connect to:', peerId);
-            
-            // Use JSON serialization for maximum browser compatibility, especially Safari/iOS
-            // Safari doesn't reliably support binary serialization in PeerJS data channels
-            const connOptions = {
-                reliable: true,  // Use reliable data channel for better stability
-                serialization: 'json'  // Required for Safari/iOS compatibility
-            };
-            
-            logNetworkEvent('initiating_connection', { 
-                myPeerId: id,
-                targetPeerId: peerId,
-                options: connOptions
-            });
-            console.log('Initiating connection with options:', connOptions);
-            
-            const conn = state.peer.connect(peerId, connOptions);
-            setupConnection(conn);
-            
-            document.getElementById('join-btn').disabled = true;
-            // Don't set status to connected yet - wait for connection.on('open')
-            // updateConnectionStatus will be called from setupConnection after 'open' event
-            updateModeratorControls();
-        });
-        
-        state.peer.on('disconnected', () => {
-            logNetworkEvent('peer_disconnected', { isHost: false });
-            console.warn('Client peer disconnected from signaling server');
-            // Try to reconnect if not destroyed
-            if (!state.peer.destroyed) {
-                console.log('Attempting to reconnect client peer...');
-                state.peer.reconnect();
-            }
-        });
-        
-        state.peer.on('error', (err) => {
-            const errorDetails = {
-                type: err.type,
-                message: err.message,
-                name: err.name,
-                stack: err.stack,
-                isHost: false,
-                targetPeerId: peerId,
-                browserInfo: browserInfo
-            };
-            
-            logNetworkEvent('join_peer_error', errorDetails);
-            console.error('Join peer error:', errorDetails);
-            
-            let errorMsg = 'Connection error: ' + err.type;
-            if (err.type === 'network') {
-                errorMsg = 'Network error. Please check your internet connection and try again.';
-            } else if (err.type === 'peer-unavailable') {
-                errorMsg = 'Unable to connect to host. The Session ID may be incorrect or the host may be offline.';
-            } else if (err.type === 'server-error') {
-                errorMsg = 'Server connection error. Please try again in a moment.';
-            } else if (err.message) {
-                errorMsg = 'Connection error: ' + err.message;
-            }
-            errorMsg += '\n\nFor detailed troubleshooting:\n1. Open browser console (F12)\n2. Check Settings → Debug Info';
-            alert(errorMsg);
-        });
+        // Update participants list
+        if (result.participants) {
+            state.participants = result.participants;
+            updateParticipantsList();
+        }
+
+        // Update UI
+        document.getElementById('join-btn').disabled = true;
+        updateModeratorControls();
+
+        // Connect WebSocket
+        connectWebSocket(sessionId, state.username, state.userId);
+
     } catch (error) {
-        logNetworkEvent('join_session_exception', { 
-            error: error.toString(),
-            message: error.message,
-            stack: error.stack,
-            targetPeerId: peerId
-        });
-        console.error('Failed to join session:', error);
-        alert('Failed to join session. Please check the session ID.\n\nError: ' + error.message + '\n\nCheck browser console (F12) for details.');
+        console.error('[API] Failed to join session:', error);
+        updateConnectionStatus('error', 'Failed to connect');
+        alert('Failed to join session: ' + error.message + '\n\nPlease check:\n1. Session ID is correct\n2. Host is online\n3. Server is accessible');
     }
 }
 
@@ -890,7 +991,7 @@ function renderRoleManagement() {
                 select.appendChild(option);
             });
             
-            select.onchange = (e) => changeUserRole(p.peerId, e.target.value);
+            select.onchange = (e) => changeUserRole(p.id, e.target.value);
             controls.appendChild(select);
             
             item.appendChild(controls);
@@ -900,18 +1001,20 @@ function renderRoleManagement() {
     });
 }
 
-function changeUserRole(peerId, newRole) {
-    const participant = state.participants.find(p => p.peerId === peerId);
+function changeUserRole(userId, newRole) {
+    const participant = state.participants.find(p => p.id === userId);
     if (participant) {
         participant.role = newRole;
         renderRoleManagement();
         updateParticipantsList();
         
         // Broadcast role change
-        broadcastMessage({
+        sendMessage({
             type: 'role_changed',
-            peerId: peerId,
-            role: newRole
+            payload: {
+                userId: userId,
+                role: newRole
+            }
         });
     }
 }
@@ -1201,10 +1304,10 @@ function handleRetentionChange(e) {
 }
 
 function handleNewSession() {
-    if (canModerate() && state.connections.length > 0) {
-        if (confirm('Create new session and reset all peers?')) {
+    if (canModerate() && state.ws && state.ws.readyState === WebSocket.OPEN) {
+        if (confirm('Create new session and notify all participants?')) {
             // Broadcast new session message
-            broadcastMessage({ type: 'new_session' });
+            sendMessage({ type: 'new_session', payload: {} });
             resetSession();
         }
     } else {
@@ -1900,18 +2003,12 @@ function handleMessage(data, conn) {
     }
 }
 
-function broadcastMessage(message) {
-    state.connections.forEach(conn => {
-        if (conn.open) {
-            conn.send(message);
-        }
-    });
-}
+// broadcastMessage replaced by sendMessage (see WebSocket section above)
 
 function broadcastState() {
-    broadcastMessage({
+    sendMessage({
         type: 'state',
-        state: {
+        payload: {
             cards: state.cards,
             groups: state.groups,
             votes: state.votes,
@@ -1922,11 +2019,11 @@ function broadcastState() {
     });
 }
 
-function addParticipant(username, peerId, role, isMe) {
-    if (!state.participants.find(p => p.peerId === peerId)) {
+function addParticipant(username, userId, role, isMe) {
+    if (!state.participants.find(p => p.id === userId)) {
         state.participants.push({
+            id: userId,
             username,
-            peerId,
             role: role || 'participant'
         });
         updateParticipantsList();
@@ -1941,18 +2038,47 @@ function updateParticipantsList() {
     }).join('');
 }
 
-function updateConnectionStatus(connected) {
+function updateConnectionStatus(status, statusText) {
     const indicator = document.getElementById('status-indicator');
     const text = document.getElementById('status-text');
     
-    if (connected) {
-        indicator.classList.remove('status-disconnected');
-        indicator.classList.add('status-connected');
-        text.textContent = state.isHost ? 'Hosting' : 'Connected';
+    // Handle both old boolean style and new string style
+    if (typeof status === 'boolean') {
+        // Legacy support
+        if (status) {
+            indicator.classList.remove('status-disconnected');
+            indicator.classList.add('status-connected');
+            text.textContent = state.isHost ? 'Hosting' : 'Connected';
+        } else {
+            indicator.classList.remove('status-connected');
+            indicator.classList.add('status-disconnected');
+            text.textContent = 'Not Connected';
+        }
     } else {
-        indicator.classList.remove('status-connected');
-        indicator.classList.add('status-disconnected');
-        text.textContent = 'Not Connected';
+        // New string-based status
+        indicator.classList.remove('status-connected', 'status-disconnected', 'status-error');
+
+        switch (status) {
+            case 'connected':
+                indicator.classList.add('status-connected');
+                text.textContent = statusText || (state.isHost ? 'Hosting' : 'Connected');
+                break;
+            case 'connecting':
+                indicator.classList.add('status-disconnected'); // Use same as disconnected for now
+                text.textContent = statusText || 'Connecting...';
+                break;
+            case 'disconnected':
+                indicator.classList.add('status-disconnected');
+                text.textContent = statusText || 'Disconnected';
+                break;
+            case 'error':
+                indicator.classList.add('status-error');
+                text.textContent = statusText || 'Error';
+                break;
+            default:
+                indicator.classList.add('status-disconnected');
+                text.textContent = statusText || status;
+        }
     }
 }
 
@@ -2117,9 +2243,11 @@ function changePhase(phase) {
     updatePhaseDisplay();
     
     // Broadcast phase change
-    broadcastMessage({
+    sendMessage({
         type: 'phase_changed',
-        phase: phase
+        payload: {
+            phase: phase
+        }
     });
     
     // Update content based on phase
@@ -2196,9 +2324,11 @@ function addCard() {
     renderCards();
     
     // Broadcast to peers
-    broadcastMessage({
+    sendMessage({
         type: 'card_added',
-        card: card
+        payload: {
+            card: card
+        }
     });
     
     // Clear input
@@ -2212,9 +2342,11 @@ function deleteCard(cardId) {
     state.cards = state.cards.filter(c => c.id !== cardId);
     renderCards();
     
-    broadcastMessage({
+    sendMessage({
         type: 'card_deleted',
-        cardId: cardId
+        payload: {
+            cardId: cardId
+        }
     });
     
     // Trigger autosave
@@ -2408,9 +2540,11 @@ function createNewGroup() {
     state.groups.push(group);
     renderGroupingPhase();
     
-    broadcastMessage({
+    sendMessage({
         type: 'group_created',
-        group: group
+        payload: {
+            group: group
+        }
     });
     
     markDirtyAndAutoSave();
@@ -2428,9 +2562,11 @@ function addCardToGroup(cardId, groupId) {
         group.cardIds.push(cardId);
         renderGroupingPhase();
         
-        broadcastMessage({
+        sendMessage({
             type: 'group_updated',
-            group: group
+            payload: {
+                group: group
+            }
         });
         
         markDirtyAndAutoSave();
@@ -2450,9 +2586,11 @@ function updateGroupName(groupId, newName) {
     if (group) {
         group.name = newName;
         
-        broadcastMessage({
+        sendMessage({
             type: 'group_updated',
-            group: group
+            payload: {
+                group: group
+            }
         });
         
         markDirtyAndAutoSave();
@@ -2545,10 +2683,13 @@ function voteForGroup(groupId) {
     
     renderVotingPhase();
     
-    broadcastMessage({
-        type: 'vote_cast',
-        groupId: groupId,
-        username: state.username
+    sendMessage({
+        type: 'vote',
+        payload: {
+            groupId: groupId,
+            userId: state.userId,
+            username: state.username
+        }
     });
     
     markDirtyAndAutoSave();
@@ -2641,9 +2782,11 @@ function addActionItem() {
     state.actionItems.push(action);
     renderActionItems();
     
-    broadcastMessage({
+    sendMessage({
         type: 'action_added',
-        action: action
+        payload: {
+            action: action
+        }
     });
     
     textInput.value = '';
@@ -2658,9 +2801,11 @@ function toggleActionItem(actionId) {
         action.completed = !action.completed;
         renderActionItems();
         
-        broadcastMessage({
+        sendMessage({
             type: 'action_updated',
-            action: action
+            payload: {
+                action: action
+            }
         });
         
         markDirtyAndAutoSave();

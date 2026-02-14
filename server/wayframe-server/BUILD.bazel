@@ -1,0 +1,58 @@
+load("@io_bazel_rules_go//go:def.bzl", "go_binary", "go_library")
+
+go_library(
+    name = "retronium_lib",
+    srcs = ["main.go"],
+    importpath = "retronium",
+    visibility = ["//visibility:private"],
+    deps = [
+        "//server/wayframe-server/api",
+        "//server/wayframe-server/ws",
+    ],
+)
+
+# =============================================================================
+# Production Binary (ARM64 for EC2 Graviton)
+# =============================================================================
+go_binary(
+    name = "retronium",
+    embed = [":retronium_lib"],
+    visibility = ["//visibility:public"],
+    goos = "linux",
+    goarch = "arm64",
+    pure = "on",  # Static linking
+)
+
+# =============================================================================
+# Development Binary (Native Architecture)
+# =============================================================================
+go_binary(
+    name = "retronium-dev",
+    embed = [":retronium_lib"],
+    visibility = ["//visibility:public"],
+)
+
+# =============================================================================
+# AMD64 Binary (for x86 servers/local Docker)
+# =============================================================================
+go_binary(
+    name = "retronium-amd64",
+    embed = [":retronium_lib"],
+    visibility = ["//visibility:public"],
+    goos = "linux",
+    goarch = "amd64",
+    pure = "on",
+)
+
+# =============================================================================
+# Container Image Builds (Linux CI only)
+# =============================================================================
+# Container builds require rules_docker which only works on Linux.
+# These targets are used in GitHub Actions CI.
+#
+# To build containers locally on Linux, uncomment rules_docker in WORKSPACE
+# and run: bazel build //server/wayframe-server:retronium_container_arm64
+#
+# For now, containers are built using Docker directly in CI using the
+# Dockerfile in this directory.
+

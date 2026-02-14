@@ -1,0 +1,198 @@
+name: E2E Tests (Bazel)
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    branches:
+      - main
+
+permissions:
+  contents: read
+  pull-requests: write
+  checks: write
+
+jobs:
+  # =============================================================================
+  # Build Server with Bazel
+  # =============================================================================
+  build-server:
+    name: Build Server
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Bazel
+        uses: bazel-contrib/setup-bazel@0.8.5
+        with:
+          bazelisk-cache: true
+          disk-cache: ${{ github.workflow }}
+          repository-cache: true
+
+      - name: Build server (AMD64 for Docker)
+        run: |
+          bazel build //server/wayframe-server:retronium-amd64 --platforms=@io_bazel_rules_go//go/toolchain:linux_amd64
+          mkdir -p dist
+          cp bazel-bin/server/wayframe-server/retronium-amd64_/retronium-amd64 dist/retronium
+          chmod +x dist/retronium
+
+      - name: Upload server binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: server-binary
+          path: dist/retronium
+          retention-days: 1
+
+  # =============================================================================
+  # Run E2E Tests
+  # =============================================================================
+  test-e2e:
+    name: E2E Tests
+    runs-on: ubuntu-latest
+    needs: build-server
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Download server binary
+        uses: actions/download-artifact@v4
+        with:
+          name: server-binary
+          path: dist/
+
+      - name: Make binary executable
+        run: chmod +x dist/retronium
+
+      - name: Start server
+        run: |
+          ./dist/retronium -port 9000 &
+          sleep 3
+          curl -f http://localhost:9000/retronium/api/health || exit 1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install Playwright
+        run: |
+          cd tests
+          npm install
+          npx playwright install chromium --with-deps
+
+      - name: Start frontend server
+        run: |
+          npx http-server -p 8080 &
+          sleep 2
+
+      - name: Run E2E tests
+        id: e2e_test
+        run: |
+          cd tests
+          node e2e-peer-test.js || TEST_EXIT=$?
+          
+          # Output results
+          if [ -f "../test-results/host-result.json" ]; then
+            echo "host_result=$(cat ../test-results/host-result.json | jq -c '.')" >> $GITHUB_OUTPUT
+          fi
+          if [ -f "../test-results/client-result.json" ]; then
+            echo "client_result=$(cat ../test-results/client-result.json | jq -c '.')" >> $GITHUB_OUTPUT
+          fi
+          
+          exit ${TEST_EXIT:-0}
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results
+          path: test-results/
+          retention-days: 30
+
+      - name: Post results to PR
+        if: always() && github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const fs = require('fs');
+            
+            let hostResult = null;
+            let clientResult = null;
+            
+            try {
+              if (fs.existsSync('test-results/host-result.json')) {
+                hostResult = JSON.parse(fs.readFileSync('test-results/host-result.json', 'utf8'));
+              }
+              if (fs.existsSync('test-results/client-result.json')) {
+                clientResult = JSON.parse(fs.readFileSync('test-results/client-result.json', 'utf8'));
+              }
+            } catch (e) {
+              console.log('Could not read test results:', e);
+            }
+            
+            const hostStatus = hostResult?.success ? '✅' : (hostResult ? '❌' : '⏳');
+            const clientStatus = clientResult?.success ? '✅' : (clientResult ? '❌' : '⏳');
+            const hostSteps = hostResult?.steps?.length || 0;
+            const clientSteps = clientResult?.steps?.length || 0;
+            
+            const body = `## 🧪 E2E Test Results (Bazel Build)
+
+| Peer | Status | Steps Completed |
+|------|--------|-----------------|
+| Host | ${hostStatus} | ${hostSteps} |
+| Client | ${clientStatus} | ${clientSteps} |
+
+**Build**: Bazel ✅
+**Server**: WebSocket-based (no P2P)
+**Test Framework**: Playwright
+
+<details>
+<summary>📋 Host Results</summary>
+
+\`\`\`json
+${JSON.stringify(hostResult, null, 2)}
+\`\`\`
+
+</details>
+
+<details>
+<summary>📋 Client Results</summary>
+
+\`\`\`json
+${JSON.stringify(clientResult, null, 2)}
+\`\`\`
+
+</details>
+`;
+            
+            // Find existing comment
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+            });
+            
+            const botComment = comments.find(comment => 
+              comment.user.type === 'Bot' && 
+              comment.body.includes('E2E Test Results')
+            );
+            
+            if (botComment) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: botComment.id,
+                body: body
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                body: body
+              });
+            }
+

@@ -1,0 +1,5 @@
+# Server directory - contains wayframe-server subdirectory
+# This file ensures the server package is properly visible
+
+exports_files(["install-ec2.sh", "nginx.conf"])
+

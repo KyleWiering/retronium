@@ -1,0 +1,58 @@
+# Bazel configuration for Retronium
+
+# =============================================================================
+# Common settings
+# =============================================================================
+
+# Enable Bzlmod (modern dependency management)
+# common --enable_bzlmod=false
+
+# Use Go modules
+build --@io_bazel_rules_go//go/config:static=true
+
+# Optimize builds
+build --compilation_mode=opt
+
+# =============================================================================
+# Platform configurations
+# =============================================================================
+
+# ARM64 (for EC2 Graviton)
+build:arm64 --platforms=@io_bazel_rules_go//go/toolchain:linux_arm64
+
+# AMD64 (for local Docker / x86 servers)
+build:amd64 --platforms=@io_bazel_rules_go//go/toolchain:linux_amd64
+
+# =============================================================================
+# CI/CD settings
+# =============================================================================
+
+# Settings for CI environments
+build:ci --disk_cache=
+build:ci --repository_cache=~/.cache/bazel-repo
+build:ci --jobs=4
+
+# =============================================================================
+# Development settings
+# =============================================================================
+
+# Fast builds for development
+build:dev --compilation_mode=fastbuild
+
+# =============================================================================
+# Test settings
+# =============================================================================
+
+test --test_output=errors
+test --test_verbose_timeout_warnings
+
+# =============================================================================
+# Go specific settings
+# =============================================================================
+
+# Enable race detector for tests (development only)
+test:race --@io_bazel_rules_go//go/config:race=true
+
+# Static linking for Go binaries (portable)
+build --@io_bazel_rules_go//go/config:pure=true
+

@@ -1,0 +1,138 @@
+name: Deploy to EC2
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'server/wayframe-server/**'
+      - '.github/workflows/deploy-ec2.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-deploy:
+    name: Build and Deploy Server
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.21'
+
+      - name: Build server for ARM64
+        run: |
+          cd server/wayframe-server
+          go mod download
+          GOOS=linux GOARCH=arm64 go build -o retronium -ldflags="-s -w" main.go
+          chmod +x retronium
+          ls -lh retronium
+
+      - name: Create deployment package
+        run: |
+          cd server/wayframe-server
+          tar -czf retronium-arm64.tar.gz retronium
+          sha256sum retronium-arm64.tar.gz > retronium-arm64.tar.gz.sha256
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: retronium-server
+          path: |
+            server/wayframe-server/retronium-arm64.tar.gz
+            server/wayframe-server/retronium-arm64.tar.gz.sha256
+          retention-days: 30
+
+      - name: Deploy to EC2
+        if: github.ref == 'refs/heads/main'
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+        run: |
+          # Setup SSH
+          mkdir -p ~/.ssh
+          echo "$SSH_PRIVATE_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -H $EC2_HOST >> ~/.ssh/known_hosts
+          
+          # Backup current binary
+          ssh -i ~/.ssh/deploy_key $EC2_USER@$EC2_HOST \
+            'sudo cp /opt/retronium/retronium /opt/retronium/retronium.backup.$(date +%Y%m%d_%H%M%S) 2>/dev/null || true'
+          
+          # Copy new binary
+          scp -i ~/.ssh/deploy_key server/wayframe-server/retronium-arm64.tar.gz $EC2_USER@$EC2_HOST:/tmp/
+          
+          # Extract and deploy
+          ssh -i ~/.ssh/deploy_key $EC2_USER@$EC2_HOST << 'ENDSSH'
+            set -e
+            cd /tmp
+            tar -xzf retronium-arm64.tar.gz
+            sudo systemctl stop retronium || true
+            sudo cp retronium /opt/retronium/retronium
+            sudo chown retronium:retronium /opt/retronium/retronium
+            sudo chmod +x /opt/retronium/retronium
+            sudo systemctl start retronium
+            rm -f retronium retronium-arm64.tar.gz
+ENDSSH
+          
+          # Wait for service to start
+          sleep 5
+
+      - name: Health check
+        if: github.ref == 'refs/heads/main'
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          DOMAIN_NAME: ${{ secrets.DOMAIN_NAME }}
+        run: |
+          # Setup SSH
+          echo "$SSH_PRIVATE_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          
+          # Check service status
+          ssh -i ~/.ssh/deploy_key $EC2_USER@$EC2_HOST \
+            'sudo systemctl status retronium --no-pager'
+          
+          # Check health endpoint locally
+          ssh -i ~/.ssh/deploy_key $EC2_USER@$EC2_HOST \
+            'curl -f http://localhost:9000/retronium/api/health || exit 1'
+          
+          # Check HTTPS endpoint (if domain configured)
+          if [ -n "$DOMAIN_NAME" ]; then
+            sleep 2
+            curl -f https://${DOMAIN_NAME}/retronium/api/health || echo "HTTPS health check failed (may need DNS propagation)"
+          fi
+
+      - name: Rollback on failure
+        if: failure() && github.ref == 'refs/heads/main'
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+        run: |
+          echo "Deployment failed, attempting rollback..."
+          echo "$SSH_PRIVATE_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          
+          ssh -i ~/.ssh/deploy_key $EC2_USER@$EC2_HOST << 'ENDSSH'
+            set -e
+            BACKUP=$(ls -t /opt/retronium/retronium.backup.* 2>/dev/null | head -n1)
+            if [ -n "$BACKUP" ]; then
+              echo "Rolling back to $BACKUP"
+              sudo systemctl stop retronium
+              sudo cp "$BACKUP" /opt/retronium/retronium
+              sudo systemctl start retronium
+              echo "Rollback complete"
+            else
+              echo "No backup found for rollback"
+            fi
+ENDSSH
+

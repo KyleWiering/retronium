@@ -1,0 +1,26 @@
+load("@rules_pkg//:pkg.bzl", "pkg_tar")
+
+# Test configuration files
+filegroup(
+    name = "test_sources",
+    srcs = [
+        "e2e-peer-test.js",
+        "package.json",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "browser_dockerfile",
+    srcs = ["Dockerfile.browser"],
+    visibility = ["//visibility:public"],
+)
+
+# Package test files
+pkg_tar(
+    name = "test_tar",
+    srcs = [":test_sources"],
+    package_dir = "tests",
+    visibility = ["//visibility:public"],
+)
+

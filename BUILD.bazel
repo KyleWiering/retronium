@@ -1,0 +1,59 @@
+load("@bazel_gazelle//:def.bzl", "gazelle")
+load("@rules_pkg//:pkg.bzl", "pkg_tar", "pkg_zip")
+
+# gazelle:prefix retronium
+gazelle(name = "gazelle")
+
+# =============================================================================
+# Client-side Static Assets
+# =============================================================================
+
+filegroup(
+    name = "client_sources",
+    srcs = [
+        "app.js",
+        "index.html",
+        "styles.css",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "client_assets",
+    srcs = [
+        ":client_sources",
+        "version.txt",
+        "README.md",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+# Package client assets as tarball
+pkg_tar(
+    name = "client_tar",
+    srcs = [":client_assets"],
+    package_dir = "www",
+    visibility = ["//visibility:public"],
+)
+
+# Package client assets as zip
+pkg_zip(
+    name = "client_zip",
+    srcs = [":client_assets"],
+    visibility = ["//visibility:public"],
+)
+
+# =============================================================================
+# Full Distribution Package (Server + Client)
+# =============================================================================
+
+pkg_tar(
+    name = "retronium_dist",
+    srcs = [
+        ":client_assets",
+        "//server/wayframe-server:retronium",
+    ],
+    package_dir = "retronium",
+    visibility = ["//visibility:public"],
+)
+
