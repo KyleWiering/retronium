@@ -1,0 +1,37 @@
+# =============================================================================
+# Example Terraform Variables
+# Copy this file to terraform.tfvars and fill in your values
+# =============================================================================
+
+# AWS Region
+aws_region = "us-east-1"
+
+# Environment (production, staging, dev)
+environment = "production"
+
+# EC2 instance type - t4g.nano is cheapest (~$3/month)
+# Options: t4g.nano, t4g.micro, t4g.small
+instance_type = "t4g.nano"
+
+# Name of your EC2 key pair (must be created in AWS console first)
+key_pair_name = "retronium-key"
+
+# Domain configuration (optional - leave empty for IP-based access)
+domain_name       = "retronium.waryway.com"
+root_domain       = "waryway.com"
+letsencrypt_email = "your-email@example.com"
+
+# GitHub repository for OIDC authentication
+github_repo = "waryway/retronium"
+
+# Set to false if you've already created the GitHub OIDC provider
+create_github_oidc = true
+
+# SSH access - RESTRICT THIS IN PRODUCTION
+# Use your IP: ["YOUR_IP/32"]
+allowed_ssh_cidrs = ["0.0.0.0/0"]
+
+# S3 bucket for static assets (optional)
+create_s3_bucket = false
+s3_bucket_name   = "retronium-static-assets"
+
